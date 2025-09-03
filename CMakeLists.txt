@@ -1,42 +1,23 @@
 cmake_minimum_required(VERSION 3.16)
 project(oneCopy C CXX)
 
-# 构建类型：默认采用 RelWithDebInfo（带 -g，便于符号化）
+# ================= 基础设置 =================
+# 默认构建类型（可被命令行覆盖）
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
 endif()
 
-# ASAN -DENABLE_ASAN=ON
-option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
-
-# 编译/链接选项：保留帧指针 + 生成 build-id
-# 注：ASan 开启时会再追加相关选项（见下）
-add_compile_options(-O2 -g -fno-omit-frame-pointer)
-add_link_options(-Wl,--build-id)
-
-# 按平台启用 ASan（与 split-debug 不冲突）
-if(ENABLE_ASAN)
-    message(STATUS "ASan ENABLED")
-    if(MSVC)
-        # MSVC/clang-cl：使用 /fsanitize=address
-        add_compile_options(/fsanitize=address /Zi)
-        add_link_options(/fsanitize=address)
-        # 建议禁用增量链接，避免调试信息异常
-        add_link_options(/INCREMENTAL:NO)
-    else()
-        # GCC/Clang（Linux/MinGW）：开启 ASan，保留帧指针与符号
-        add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
-        add_link_options(-fsanitize=address)
-        # 若目标运行环境缺少共享 libasan，可考虑静态链接：
-        # add_link_options(-static-libasan)
-    endif()
+# Debug 下若未显式设置，则默认开启 ASan
+if(NOT DEFINED ENABLE_ASAN AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(ENABLE_ASAN ON)
 endif()
+option(ENABLE_ASAN "Enable AddressSanitizer" ${ENABLE_ASAN})
 
-# 查找 objcopy/strip（优先 LLVM 版本，退回 GNU binutils）
+# ================= split-debug 工具 =================
 find_program(CMAKE_OBJCOPY NAMES llvm-objcopy objcopy REQUIRED)
 find_program(CMAKE_STRIP   NAMES llvm-strip   strip   REQUIRED)
 
-# 函数：对目标做 split-debug（只编译一次，产出 .debug + strip 发布件）
+# 拆分符号：为目标生成 .debug，并对发布件 strip + 回挂 debuglink
 function(add_split_debug TARGET_NAME)
     get_target_property(_type ${TARGET_NAME} TYPE)
     if(NOT _type)
@@ -62,14 +43,64 @@ function(add_split_debug TARGET_NAME)
     )
 endfunction()
 
-# 先定义可执行文件（注意顺序）
-add_executable(app
-        ${CMAKE_SOURCE_DIR}/main.cpp
+# ================= 目标与编译选项 =================
+add_executable(app ${CMAKE_SOURCE_DIR}/main.cpp)
+
+# 统一：保留帧指针（所有配置）
+target_compile_options(app PRIVATE -fno-omit-frame-pointer)
+
+# 非 Windows：写入 build-id
+if(NOT WIN32)
+    target_link_options(app PRIVATE -Wl,--build-id=sha1)
+endif()
+
+# 分配置优化等级（逐项 genex，避免参数拼接错误）
+# Debug: -O0 -g
+target_compile_options(app PRIVATE
+        $<$<CONFIG:Debug>:-O0>
+        $<$<CONFIG:Debug>:-g>
+)
+# RelWithDebInfo: -O2 -g
+target_compile_options(app PRIVATE
+        $<$<CONFIG:RelWithDebInfo>:-O2>
+        $<$<CONFIG:RelWithDebInfo>:-g>
+)
+# Release: -O3 -g -DNDEBUG  （保留 -g 便于线上符号化）
+target_compile_options(app PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release>:-g>
+        $<$<CONFIG:Release>:-DNDEBUG>
 )
 
-# 再对目标做 split-debug
+# ASan（仅 Debug/RelWithDebInfo 注入）
+if(ENABLE_ASAN)
+    message(STATUS "ASan ENABLED")
+    if(MSVC)
+        target_compile_options(app PRIVATE
+                $<$<CONFIG:Debug>:/fsanitize=address> $<$<CONFIG:Debug>:/Zi>
+                $<$<CONFIG:RelWithDebInfo>:/fsanitize=address> $<$<CONFIG:RelWithDebInfo>:/Zi>
+        )
+        target_link_options(app PRIVATE
+                $<$<CONFIG:Debug>:/fsanitize=address> $<$<CONFIG:Debug>:/INCREMENTAL:NO>
+                $<$<CONFIG:RelWithDebInfo>:/fsanitize=address> $<$<CONFIG:RelWithDebInfo>:/INCREMENTAL:NO>
+        )
+    else()
+        target_compile_options(app PRIVATE
+                $<$<CONFIG:Debug>:-fsanitize=address>
+                $<$<CONFIG:RelWithDebInfo>:-fsanitize=address>
+        )
+        target_link_options(app PRIVATE
+                $<$<CONFIG:Debug>:-fsanitize=address>
+                $<$<CONFIG:RelWithDebInfo>:-fsanitize=address>
+        )
+        # 若运行环境缺少共享 libasan，可按需启用静态链接（体积会变大）：
+        # target_link_options(app PRIVATE $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:-static-libasan>)
+    endif()
+endif()
+
+# 生成发布件与符号件
 add_split_debug(app)
 
-# 可选安装规则
+# 安装（可选）
 include(GNUInstallDirs)
 install(TARGETS app RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
